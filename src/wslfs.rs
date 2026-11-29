@@ -5,8 +5,8 @@ use std::io::Result;
 use windows::Win32::Foundation::HANDLE;
 
 use crate::distro::{Distro, FsType};
-use crate::ea_parse::{EaEntry, EaEntryCow, EaEntryRaw};
-use crate::ntfs_io::{delete_reparse_point, write_reparse_point};
+use crate::ea_parse::{EaEntry, EaEntryCow};
+use crate::ntfs_io::{delete_reparse_point, read_reparse_point, write_reparse_point};
 use crate::posix::{lsperms, StModeType};
 use crate::wsl_file::{WslFile, WslFileAttributes};
 
@@ -116,9 +116,11 @@ impl<'a> WslfsParsed<'a> {
     pub fn load<'b: 'a, 'c, Bytes: AsRef<[u8]>>(wsl_file: &'c WslFile, ea_parsed: &'b Option<Vec<EaEntry<Bytes>>>) -> Self {
         let mut p = Self::default();
 
-        p.reparse_tag = wsl_file.reparse_tag.map(WslfsReparseTag::from_tag_id);
-        if wsl_file.reparse_tag == Some(IO_REPARSE_TAG_LX_SYMLINK) {
-            p.symlink = read_lx_symlink(wsl_file.file_handle).ok();
+        if wsl_file.reparse_tag != 0 {
+            p.reparse_tag = Some(WslfsReparseTag::from_tag_id(wsl_file.reparse_tag));
+            if wsl_file.reparse_tag == IO_REPARSE_TAG_LX_SYMLINK {
+                p.symlink = read_lx_symlink(wsl_file.file_handle).ok();
+            }
         }
 
         p.lx_dot_ea = vec![];
@@ -301,7 +303,7 @@ impl<'a> WslFileAttributes<'a> for WslfsParsed<'a> {
             }
         }).collect();
 
-        unsafe { write_ea(wsl_file.file_handle, &ea_out.buffer) }
+        write_ea(wsl_file.file_handle, &ea_out.buffer)
     }
 }
 
@@ -362,7 +364,7 @@ struct ReparseDataBufferLxSymlink {
 }
 
 fn read_lx_symlink(file_handle: HANDLE) -> Result<String> {
-    let raw_buf = unsafe { crate::ntfs_io::read_reparse_point(file_handle)? };
+    let raw_buf = read_reparse_point(file_handle)?;
 
     let data_idx = offset_of!(ReparseDataBufferLxSymlink, lx_symlink_sig);
     let link_idx = offset_of!(ReparseDataBufferLxSymlink, link);
@@ -392,24 +394,25 @@ fn read_lx_symlink(file_handle: HANDLE) -> Result<String> {
 }
 
 // only for wslfs -> lxfs
-pub unsafe fn delete_wslfs_reparse_point(wsl_file: &mut WslFile) -> Result<()> {
+pub fn delete_wslfs_reparse_point(wsl_file: &mut WslFile) -> Result<()> {
     assert!(wsl_file.writable);
-    assert!(wsl_file.reparse_tag.is_some());
-    delete_reparse_point(wsl_file.file_handle, wsl_file.reparse_tag.unwrap())?;
-    wsl_file.reparse_tag = None;
+    assert!(wsl_file.reparse_tag != 0);
+    delete_reparse_point(wsl_file.file_handle, wsl_file.reparse_tag)?;
+    wsl_file.reparse_tag = 0;
     wsl_file.reopen_to_write()?; // open as normal file
     Ok(())
 }
 
-// only for change wslfs file type
+// only for lxfs -> wslfs
 pub unsafe fn set_wslfs_reparse_point(wsl_file: &mut WslFile, tag: StModeType, symlink: Option<&str>) -> Result<()> {
     assert!(wsl_file.writable);
 
     let reparse_tag_id = tag.tag_id();
-    if let Some(t) = wsl_file.reparse_tag {
+    if wsl_file.reparse_tag != 0 {
+        let t = wsl_file.reparse_tag;
         if t != reparse_tag_id {
             delete_reparse_point(wsl_file.file_handle, t)?;
-            wsl_file.reparse_tag = None;
+            wsl_file.reparse_tag = 0;
         }
     } else {
         // TODO: reopen with reparse data
@@ -440,6 +443,6 @@ pub unsafe fn set_wslfs_reparse_point(wsl_file: &mut WslFile, tag: StModeType, s
     };
 
     write_reparse_point(wsl_file.file_handle, buf.as_mut_slice())?;
-    wsl_file.reparse_tag = Some(reparse_tag_id);
+    wsl_file.reparse_tag = reparse_tag_id;
     Ok(())
 }

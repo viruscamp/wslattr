@@ -91,27 +91,27 @@ const RWX: [&'static str; 8] = [ "---", "--x", "-w-", "-wx", "r--", "r-x", "rw-"
 
 /* Convert a mode field into "ls -l" type perms field. */
 pub fn lsperms(mode: u32) -> String {
-    let mut bits = ['-' as u8; 10];
+    let mut bits = [b'-'; 10];
 
     bits[0] = StModeType::from_mode(mode).name().1 as u8;
 
-    let rwx = RWX[((mode >> 6) & 7) as usize];
-    bits[1..4].copy_from_slice(rwx.as_bytes());
+    let rwxu = RWX[((mode & S_IRWXU) >> 6) as usize];
+    bits[1..4].copy_from_slice(rwxu.as_bytes());
 
-    let rwx = RWX[((mode >> 3) & 7) as usize];
-    bits[4..7].copy_from_slice(rwx.as_bytes());
+    let rwxg = RWX[((mode & S_IRWXG) >> 3) as usize];
+    bits[4..7].copy_from_slice(rwxg.as_bytes());
 
-    let rwx = RWX[(mode & 7) as usize];
-    bits[7..10].copy_from_slice(rwx.as_bytes());
+    let rwxo = RWX[(mode & S_IRWXO) as usize];
+    bits[7..10].copy_from_slice(rwxo.as_bytes());
 
     if (mode & S_ISUID) != 0 {
-        bits[3] = if (mode & S_IXUSR) !=0 { 's' } else { 'S' } as u8;
+        bits[3] = if (mode & S_IXUSR) !=0 { b's' } else { b'S' };
     }
     if (mode & S_ISGID) != 0 {
-        bits[6] = if (mode & S_IXGRP) !=0 { 's' } else { 'S' } as u8;
+        bits[6] = if (mode & S_IXGRP) !=0 { b's' } else { b'S' };
     }
     if (mode & S_ISTXT) != 0 {
-        bits[9] = if (mode & S_IXOTH) !=0 { 't' } else { 'T' } as u8;
+        bits[9] = if (mode & S_IXOTH) !=0 { b't' } else { b'T' };
     }
 
     return String::from_utf8_lossy(&bits).into_owned();
@@ -142,12 +142,13 @@ pub fn chmod_part(mut mode: u32, mode_str: &str) -> Result<u32, ()> {
     );
 
     if let Some(c) = MODE_PATTERN.captures(mode_str) {
-        let (full, [whoes, actions, whats]) = c.extract();
+        let (_full, [whoes, actions, whats]) = c.extract();
         let act = actions.chars().nth(0).unwrap();
         if whoes == "" && whats == "t" {
             mode = chmod_bit(mode, 'o', act, 't');
         } else {
-            let who = whoes.chars().nth(0).unwrap();
+            // default to u, that is not like chmod: '+r'->'a+r', '+w'->'u+w',  '+x'->'a+x', 
+            let who = whoes.chars().nth(0).unwrap_or('u');
             for what in whats.chars() {
                 mode = chmod_bit(mode, who, act, what);
             }

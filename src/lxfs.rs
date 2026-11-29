@@ -2,10 +2,10 @@ use std::borrow::Cow;
 use std::mem::{offset_of, transmute};
 use std::ptr::{addr_of, slice_from_raw_parts};
 
-use windows::Wdk::Storage::FileSystem::FILE_BASIC_INFORMATION;
+use windows::Wdk::Storage::FileSystem::FILE_STAT_INFORMATION;
 
 use crate::distro::{Distro, FsType};
-use crate::ea_parse::{EaEntry, EaEntryRaw};
+use crate::ea_parse::{EaEntry};
 use crate::posix::{lsperms, StModeType, DEFAULT_MODE};
 use crate::ntfs_io::read_data;
 use crate::time_utils::{i64_to_lxfs_time, LxfsTime};
@@ -33,7 +33,7 @@ pub struct EaLxattrbV1 {
 }
 
 impl EaLxattrbV1 {
-    pub fn new(basic_file_info: &Option<FILE_BASIC_INFORMATION>) -> Self {
+    pub fn new(file_stat_info: Option<&FILE_STAT_INFORMATION>) -> Self {
         let mut lxattrb = Self {
             flags: 0,
             version: 1,
@@ -49,7 +49,7 @@ impl EaLxattrbV1 {
             st_ctime: 0,
         };
 
-        if let Some(fbi) = basic_file_info {
+        if let Some(fbi) = file_stat_info {
             (lxattrb.st_atime, lxattrb.st_atime_nsec) = i64_to_lxfs_time(fbi.LastAccessTime).into();
             (lxattrb.st_mtime, lxattrb.st_mtime_nsec) = i64_to_lxfs_time(fbi.LastWriteTime).into();
             (lxattrb.st_ctime, lxattrb.st_ctime_nsec) = i64_to_lxfs_time(fbi.ChangeTime).into();
@@ -65,7 +65,7 @@ pub struct LxfsParsed<'a> {
     lxxattr: Option<Vec<LxxattrEntry<'a>>>,
     pub symlink: Option<String>,
 
-    pub basic_file_info: Option<FILE_BASIC_INFORMATION>,
+    pub file_stat_info: Option<FILE_STAT_INFORMATION>,
 }
 
 const MINORBITS: usize = 20;
@@ -84,7 +84,7 @@ pub const fn make_dev(ma: u32, mi: u32) -> u32 {
 impl<'a> LxfsParsed<'a> {
     pub fn load<'b: 'a, 'c, Bytes: AsRef<[u8]>>(wsl_file: &'c WslFile, ea_parsed: &'b Option<Vec<EaEntry<Bytes>>>)-> Self {
         let mut p = Self::default();
-        p.basic_file_info = wsl_file.basic_file_info;
+        p.file_stat_info = Some(wsl_file.file_stat_info);
 
         if let Some(ea_parsed) = ea_parsed {
             for ea_entry in ea_parsed {
@@ -94,7 +94,7 @@ impl<'a> LxfsParsed<'a> {
                     
                     if let Some(mode) = p.get_mode() {
                         if StModeType::from_mode(mode) == StModeType::LNK {
-                            let buf = unsafe { read_data(wsl_file.file_handle) }.unwrap();
+                            let buf = read_data(wsl_file.file_handle).unwrap();
                             let symlink = String::from_utf8(buf).unwrap();
                             p.symlink = Some(symlink);
                         }
@@ -111,7 +111,7 @@ impl<'a> LxfsParsed<'a> {
 
     fn lxattrb_mut(&mut self) -> &mut EaLxattrbV1 {
         let lxattrb = self.lxattrb.take().unwrap_or_else(|| {
-            Cow::Owned(EaLxattrbV1::new(&self.basic_file_info))
+            Cow::Owned(EaLxattrbV1::new(self.file_stat_info.as_ref()))
         });
         self.lxattrb = Some(lxattrb);
         self.lxattrb.as_mut().unwrap().to_mut()
@@ -220,13 +220,13 @@ impl<'a> WslFileAttributes<'a> for LxfsParsed<'a> {
     }
     
     fn set_dev_major(&mut self, ma: u32) {
-        let mut lxattrb = self.lxattrb_mut();
+        let lxattrb = self.lxattrb_mut();
         let st_rdev = lxattrb.st_rdev;
         lxattrb.st_rdev = make_dev(ma, dev_minor(st_rdev));
     }
     
     fn set_dev_minor(&mut self, mi: u32) {
-        let mut lxattrb = self.lxattrb_mut();
+        let lxattrb = self.lxattrb_mut();
         let st_rdev = lxattrb.st_rdev;
         lxattrb.st_rdev = make_dev(dev_major(st_rdev), mi);
     }
@@ -281,7 +281,7 @@ impl<'a> WslFileAttributes<'a> for LxfsParsed<'a> {
             self.lxxattr = Some(t);
         }
 
-        unsafe { write_ea(wsl_file.file_handle, &ea_out.buffer) }
+        write_ea(wsl_file.file_handle, &ea_out.buffer)
     }
 }
 

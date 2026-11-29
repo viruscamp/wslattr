@@ -1,18 +1,17 @@
-#![cfg_attr(debug_assertions, allow(dead_code, unused_imports, unused_variables, unused_mut))]
+//#![cfg_attr(debug_assertions, allow(dead_code, unused_imports, unused_variables, unused_mut))]
 
 use std::fmt::Write;
 use std::path::{absolute, Path, PathBuf};
-use clap::{arg, command, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 
 use ea_parse::{EaEntry, EaOut};
 use lxfs::{EaLxattrbV1, LxfsParsed, LxxattrOut, LXATTRB, LXXATTR};
-use ntfs_io::{delete_reparse_point, query_file_basic_infomation, write_data};
+use ntfs_io::{delete_reparse_point, write_data};
 use path_utils::{is_path_prefix_disk, is_unix_absolute, try_get_abs_path_prefix, try_get_distro_from_unc_prefix};
 use distro::{Distro, DistroSource, FsType};
 use posix::{chmod_all, lsperms, StModeType, DEFAULT_MODE};
-use time_utils::LxfsTime;
 use windows::Win32::Foundation::HANDLE;
-use wsl_file::{open_handle, WslFile, WslFileAttributes};
+use wsl_file::{WslFile, WslFileAttributes};
 use wslfs::WslfsParsed;
 
 use crate::time_utils::i64_to_lxfs_time;
@@ -194,12 +193,12 @@ fn main() {
                 }
             },
             SetEa { path, name, value } => {
-                let wsl_file = unsafe { open_handle(&path, true) }.unwrap();
+                let wsl_file = WslFile::open(&path, true).unwrap();
                 let value_bytes = value.map(|v| escape_utils::unescape(&v).expect("invalid value"));
                 set_ea(wsl_file.file_handle, name.as_bytes(), value_bytes.as_ref().map(|v| v.as_slice()));
             },
             GetEa { path, name } => {
-                let mut wsl_file = unsafe { open_handle(&path, true) }.unwrap();
+                let mut wsl_file = WslFile::open(&path, true).unwrap();
                 get_ea(&mut wsl_file, name);
             }
         }
@@ -431,7 +430,7 @@ fn try_load_distro<S: AsRef<str>, P: AsRef<Path>>(arg_distro: Option<S>, path: O
         if !is_unix_absolute(in_path) && in_path.is_absolute() {
             //println!("try load distro fron file path: {}", in_path.display());
             let distro = distro::try_load_from_absolute_path(in_path);
-            if let Ok(mut d) = distro {
+            if let Ok(d) = distro {
                 if d.fs_type.is_none() {
                     println!("[WARNING] distro: {} loaded from file path is WSL2, ignore it", &d.name);
                 } else {
@@ -443,7 +442,7 @@ fn try_load_distro<S: AsRef<str>, P: AsRef<Path>>(arg_distro: Option<S>, path: O
     }
 
     // try load distro fron current path
-    if let Ok(mut d) = distro::try_load_from_current_dir() {
+    if let Ok(d) = distro::try_load_from_current_dir() {
         if d.fs_type.is_none() {
             println!("[WARNING] distro: {} loaded from current dir is WSL2, ignore it", &d.name);
         } else {
@@ -507,10 +506,8 @@ fn load_wsl_file(in_path: &Path, distro: Option<&Distro>) -> Option<WslFile> {
 
     println!("real path: {}", &real_path.display());
 
-    unsafe {
-        let wsl_file = wsl_file::open_handle(&real_path, false).expect("failed to open file");
-        return Some(wsl_file);
-    }
+    let wsl_file = WslFile::open(&real_path, false).expect("failed to open file");
+    return Some(wsl_file);
 }
 
 fn downgrade_distro(distro: &mut Distro) {
@@ -530,7 +527,7 @@ fn downgrade_distro(distro: &mut Distro) {
 }
 
 fn downgrade_path(real_path: &Path) -> std::io::Result<()> {
-    let mut wsl_file = unsafe { wsl_file::open_handle(&real_path, false)? };
+    let mut wsl_file = WslFile::open(&real_path, false)?;
     let ea_buffer = wsl_file.read_ea().unwrap_or(None);
     
     let ea_parsed = ea_buffer.as_ref()
@@ -561,7 +558,7 @@ fn downgrade(wsl_file: &mut WslFile,  wslfs: &WslfsParsed, lxfs: &LxfsParsed) {
     let mut ea_out = EaOut::default();
 
     // 1. for all files, set LXATTRB
-    let mut lxattrb = EaLxattrbV1::new(&wsl_file.basic_file_info);
+    let mut lxattrb = EaLxattrbV1::new(Some(&wsl_file.file_stat_info));
 
     lxattrb.st_uid = wslfs.get_uid().unwrap_or(0);
     lxattrb.st_gid = wslfs.get_gid().unwrap_or(0);
@@ -591,52 +588,43 @@ fn downgrade(wsl_file: &mut WslFile,  wslfs: &WslfsParsed, lxfs: &LxfsParsed) {
     for ea in ea_to_remove {
         ea_out.add(ea,"".as_bytes());
     }
-    unsafe {
-        let _ = wsl_file.reopen_to_write();
-        let _ = ntfs_io::write_ea(wsl_file.file_handle, &ea_out.buffer);
-    }
+
+    // donot exit for one file
+    let _ = wsl_file.reopen_to_write();
+    let _ = ntfs_io::write_ea(wsl_file.file_handle, &ea_out.buffer);
 
     // 3. special files, remove sparse point
     if let Some(t) = wslfs.reparse_tag {
         if  t != StModeType::UNKNOWN {
             use wslfs::WslfsReparseTag;
-            unsafe {
-                let _ = delete_reparse_point(wsl_file.file_handle, t.tag_id());
-            }
+            let _ = delete_reparse_point(wsl_file.file_handle, t.tag_id());
         }
     }
 
     // 4. symlink files, write file content
     if let Some(ref symlink) = wslfs.symlink {
-        unsafe {
-            let _ = wsl_file.reopen_to_write();
-            let _ = write_data(wsl_file.file_handle, symlink.as_bytes());
-        }
+        let _ = wsl_file.reopen_to_write();
+        let _ = write_data(wsl_file.file_handle, symlink.as_bytes());
     }
 }
 
 fn print_file_time(wsl_file: &WslFile) {
-    if let Some(fbi) = wsl_file.basic_file_info {
-        let creation_time = i64_to_lxfs_time(fbi.CreationTime);
-        println!("{:28}{}", "CreationTime:", creation_time);
-        let last_access_time = i64_to_lxfs_time(fbi.LastAccessTime);
-        println!("{:28}{}", "LastAccessTime:", last_access_time);
-        let last_write_time = i64_to_lxfs_time(fbi.LastWriteTime);
-        println!("{:28}{}", "LastWriteTime:", last_write_time);
-        let change_time = i64_to_lxfs_time(fbi.ChangeTime);
-        println!("{:28}{}", "ChangeTime:", change_time);
-    } else {
-        println!("[ERROR] cannot query file times")
-    }
+    let fbi = wsl_file.file_stat_info;
+    let creation_time = i64_to_lxfs_time(fbi.CreationTime);
+    println!("{:28}{}", "CreationTime:", creation_time);
+    let last_access_time = i64_to_lxfs_time(fbi.LastAccessTime);
+    println!("{:28}{}", "LastAccessTime:", last_access_time);
+    let last_write_time = i64_to_lxfs_time(fbi.LastWriteTime);
+    println!("{:28}{}", "LastWriteTime:", last_write_time);
+    let change_time = i64_to_lxfs_time(fbi.ChangeTime);
+    println!("{:28}{}", "ChangeTime:", change_time);
 }
 
 fn set_ea(file_handle: HANDLE, name: &[u8], value: Option<&[u8]>) {
     // add, change, delete
     let mut ea_out = EaOut::default();
     ea_out.add(name, value.unwrap_or(&[0;0]));
-    unsafe {
-        let _ = ntfs_io::write_ea(file_handle, &ea_out.buffer);
-    }
+    let _ = ntfs_io::write_ea(file_handle, &ea_out.buffer);
 }
 
 fn get_ea(wsl_file: &mut WslFile, name: Option<String>) {
@@ -647,6 +635,11 @@ fn get_ea(wsl_file: &mut WslFile, name: Option<String>) {
         println!("EAs count: {}", ea_parsed.len());
         for ea_entry in ea_parsed {
             let ea_name = String::from_utf8_lossy(ea_entry.name.as_ref());
+            if let Some(ref n) = name {
+                if n.as_str() != ea_name {
+                    continue;
+                }
+            }
             let bytes = ea_entry.value;
             let mut out = String::with_capacity(bytes.len() + 16);
             write!(&mut out, "0x").unwrap();

@@ -38,11 +38,11 @@ pub fn get_buffer<T: Sized>(t: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts(pt, size_of::<T>()) }
 }
 
-pub type EaEntryRaw<'a> = EaEntry<&'a [u8]>;
+//pub type EaEntryRaw<'a> = EaEntry<&'a [u8]>;
 
 pub type EaEntryCow<'a> = EaEntry<Cow<'a, [u8]>>;
 
-pub type EaEntryOwned = EaEntry<Vec<u8>>;
+//pub type EaEntryOwned = EaEntry<Vec<u8>>;
 
 /// 12, aligned size, could not be used
 #[allow(dead_code)] 

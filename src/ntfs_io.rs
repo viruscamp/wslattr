@@ -1,23 +1,36 @@
 use std::ffi::c_void;
 use std::mem::{offset_of, transmute};
-use std::io::{Error, Result};
-use std::ptr::{addr_of, null_mut};
+use std::io::{Result};
+use std::ptr::{addr_of};
+use std::path::Path;
+use std::os::windows::ffi::OsStrExt;
 
-use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows::core::{HRESULT, PCSTR, PWSTR};
-use windows::Win32::Foundation::{STATUS_SUCCESS, STATUS_BUFFER_OVERFLOW, ERROR_MORE_DATA, HANDLE, HLOCAL, MAX_PATH, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_IGNORE_IMPERSONATED_DEVICEMAP, STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING, WIN32_ERROR};
+use windows::core::{HRESULT, PCWSTR};
+use windows::Wdk::Foundation::{OBJECT_ATTRIBUTES};
 use windows::Wdk::Storage::FileSystem::{
+    RtlDosPathNameToNtPathName_U_WithStatus,
     NtOpenFile, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    NtQueryInformationFile, FILE_BASIC_INFORMATION, FILE_STANDARD_INFORMATION, FileBasicInformation, FileStandardInformation,
-    NtQueryEaFile, FILE_EA_INFORMATION, FileEaInformation,
+    NtQueryInformationFile, NtQueryInformationByName, FILE_INFORMATION_CLASS,    
+    FileEaInformation, FILE_EA_INFORMATION,
+    FileStandardInformation, FILE_STANDARD_INFORMATION,
+    FileStatInformation, FILE_STAT_INFORMATION,
+    NtQueryEaFile,
     NtSetEaFile,
     NtReadFile,
     NtWriteFile,
     NtFsControlFile, REPARSE_DATA_BUFFER,
 };
+use windows::Win32::Foundation::{
+    HANDLE, NTSTATUS, UNICODE_STRING,
+    STATUS_SUCCESS, STATUS_BUFFER_OVERFLOW, STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_REPARSE_POINT_ENCOUNTERED,
+    OBJ_CASE_INSENSITIVE, OBJ_IGNORE_IMPERSONATED_DEVICEMAP,
+};
 use windows::Win32::System::IO::{IO_STATUS_BLOCK};
-use windows::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, REPARSE_GUID_DATA_BUFFER};
 use windows::Win32::System::Ioctl::{FSCTL_DELETE_REPARSE_POINT, FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
+use windows::Win32::Storage::FileSystem::{
+    REPARSE_GUID_DATA_BUFFER,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 pub trait ToIoError {
     fn to_io_error(self) -> std::io::Error;
@@ -33,16 +46,31 @@ impl ToIoError for NTSTATUS {
     }
 }
 
+pub fn to_nt_path(path: impl AsRef<Path>) -> Result<UNICODE_STRING> {
+    let path_u16: Vec<u16> = path.as_ref().as_os_str().encode_wide().chain([0u16]).collect();
+    let mut full_path = UNICODE_STRING::default();
+    let nt_status = unsafe { RtlDosPathNameToNtPathName_U_WithStatus(
+        PCWSTR(path_u16.as_ptr()),
+        &mut full_path as *mut _,
+        None,
+        None,
+    ) };
+    if nt_status.is_err() {
+        println!("[ERROR] RtlDosPathNameToNtPathName_U_WithStatus: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
+        return Err(nt_status.to_io_error());
+    }
+    return Ok(full_path);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenFileType {
     Normal,
     ReparsePoint,
 }
 
-pub unsafe fn open_file(file_path: &UNICODE_STRING, writable: bool) -> Result<(HANDLE, OpenFileType)> {
+pub fn open_file(file_path: &UNICODE_STRING, writable: bool) -> Result<(HANDLE, OpenFileType)> {
     let mut isb = IO_STATUS_BLOCK::default();
     let mut oa = OBJECT_ATTRIBUTES::default();
-
     oa.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
     oa.ObjectName = file_path as *const _;
     // donot use OBJ_DONT_REPARSE as it will stop at C:
@@ -61,26 +89,25 @@ pub unsafe fn open_file(file_path: &UNICODE_STRING, writable: bool) -> Result<(H
         FILE_SHARE_READ
     };
     let mut file_handle = HANDLE::default();
-    let nt_status = NtOpenFile(
+    let nt_status = unsafe { NtOpenFile(
         &mut file_handle,
         desire_access.0,
         &mut oa,
         &mut isb,
         share_access.0,
         FILE_SYNCHRONOUS_IO_NONALERT.0,
-    );
+    ) };
     if nt_status.is_err() {
         if nt_status == STATUS_IO_REPARSE_TAG_NOT_HANDLED || nt_status == STATUS_REPARSE_POINT_ENCOUNTERED {
-            let nt_status = NtOpenFile(
+            let nt_status = unsafe { NtOpenFile(
                 &mut file_handle,
                 desire_access.0,
                 &mut oa,
                 &mut isb,
                 share_access.0,
                 FILE_SYNCHRONOUS_IO_NONALERT.0 | FILE_OPEN_REPARSE_POINT.0
-            );
+            )};
             if nt_status.is_err() {
-                
                 println!("[ERROR] NtOpenFile: {:#x} {}, open as REPARSE_POINT", nt_status.0, nt_status.to_hresult().message());
                 //println!("{}", error_msg_ntdll(nt_status.0 as u32).unwrap());
                 return Err(nt_status.to_io_error());
@@ -95,29 +122,15 @@ pub unsafe fn open_file(file_path: &UNICODE_STRING, writable: bool) -> Result<(H
 }
 
 /// `NtQueryEaFile` can read known EA's, but there are 'LX.LINUX.ATTR.*', so we'd read all.
-pub unsafe fn read_ea_all(file_handle: HANDLE) -> Result<Option<Vec<u8>>> {
-    let mut isb = IO_STATUS_BLOCK::default();
-    let mut ea_info = FILE_EA_INFORMATION::default();
-  
-    // Query the Extended Attribute length
-    let nt_status = NtQueryInformationFile(
-        file_handle,
-        transmute(&mut isb),
-        transmute(&mut ea_info),
-        size_of::<FILE_EA_INFORMATION>() as u32,
-        FileEaInformation
-    );
-    if nt_status.is_err() {
-        println!("[ERROR] NtQueryInformationFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
-        return Err(nt_status.to_io_error());
-    }
+pub fn read_ea_all(file_handle: HANDLE) -> Result<Option<Vec<u8>>> {
+    let ea_info = query_file_ea_information(file_handle)?;
     if ea_info.EaSize == 0 {
         return Ok(None);
     }
 
     let mut buf = vec![0u8; ea_info.EaSize as usize];
-
-    let nt_status = NtQueryEaFile(
+    let mut isb = IO_STATUS_BLOCK::default();
+    let nt_status = unsafe { NtQueryEaFile(
         file_handle,
         &mut isb,
         transmute(buf.as_mut_ptr()),
@@ -127,7 +140,7 @@ pub unsafe fn read_ea_all(file_handle: HANDLE) -> Result<Option<Vec<u8>>> {
         0,
         None,
         true,
-    );
+    ) };
     if nt_status.is_err() {
         println!("[ERROR] NtQueryEaFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
@@ -137,14 +150,14 @@ pub unsafe fn read_ea_all(file_handle: HANDLE) -> Result<Option<Vec<u8>>> {
 }
 
 /// It's safe to save only changed EA's.
-pub unsafe fn write_ea(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
+pub fn write_ea(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
     let mut isb = IO_STATUS_BLOCK::default();
-    let nt_status = NtSetEaFile(
+    let nt_status = unsafe { NtSetEaFile(
         file_handle,
         transmute(&mut isb),
         transmute(buf.as_ptr()),
         buf.len() as u32,
-    );
+    ) };
     if nt_status.is_err() {
         println!("[ERROR] NtSetEaFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
@@ -152,9 +165,9 @@ pub unsafe fn write_ea(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
-unsafe fn read_reparse_point_inner(file_handle: HANDLE, out_buf: &mut [u8]) -> (NTSTATUS, usize) {
+fn read_reparse_point_inner(file_handle: HANDLE, out_buf: &mut [u8]) -> (NTSTATUS, usize) {
     let mut isb = IO_STATUS_BLOCK::default();
-    let nt_status = NtFsControlFile(
+    let nt_status = unsafe { NtFsControlFile(
         file_handle,
         None, None, None,
         &mut isb as *mut _,
@@ -163,23 +176,23 @@ unsafe fn read_reparse_point_inner(file_handle: HANDLE, out_buf: &mut [u8]) -> (
         0,
         Some(out_buf.as_mut_ptr() as *mut c_void),
         out_buf.len() as u32,
-    );
+    ) };
     return (nt_status, isb.Information);
 }
 
-pub unsafe fn read_reparse_point(file_handle: HANDLE) -> Result<Vec<u8>> {
+pub fn read_reparse_point(file_handle: HANDLE) -> Result<Vec<u8>> {
     // a reasonable init buf size 64
     const BUF_SIZE_INIT: usize = 64;
     const _: () = assert!(BUF_SIZE_INIT >= size_of::<REPARSE_DATA_BUFFER>());
-    let buf_size = BUF_SIZE_INIT;
-    let mut buf = vec![0; buf_size];
+    const _: () = assert!(BUF_SIZE_INIT >= size_of::<REPARSE_GUID_DATA_BUFFER>());
 
+    let mut buf = vec![0; BUF_SIZE_INIT];
     let (mut nt_status, mut bytes_returned) = read_reparse_point_inner(file_handle, &mut buf);
     if nt_status == STATUS_BUFFER_OVERFLOW {
         // retry with new buf
         let reparse_buf = buf.as_ptr() as *const REPARSE_GUID_DATA_BUFFER;
         // larger than need in most case
-        let reparse_data_len = (*reparse_buf).ReparseDataLength as usize;
+        let reparse_data_len = unsafe { *reparse_buf }.ReparseDataLength as usize;
         let buf_size = size_of::<REPARSE_GUID_DATA_BUFFER>() + reparse_data_len;
         //let buf_size = offset_of!(REPARSE_GUID_DATA_BUFFER, ReparseGuid) + reparse_data_len; // actual
         buf = vec![0; buf_size];
@@ -193,9 +206,9 @@ pub unsafe fn read_reparse_point(file_handle: HANDLE) -> Result<Vec<u8>> {
     return Ok(buf);
 }
 
-pub unsafe fn write_reparse_point(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
+pub fn write_reparse_point(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
     let mut isb = IO_STATUS_BLOCK::default();
-    let nt_status = NtFsControlFile(
+    let nt_status = unsafe { NtFsControlFile(
         file_handle,
         None, None, None,
         &mut isb as *mut _,
@@ -204,7 +217,7 @@ pub unsafe fn write_reparse_point(file_handle: HANDLE, buf: &[u8]) -> Result<()>
         buf.len() as u32,
         None,
         0,
-    );
+    ) };
     if nt_status.is_err() {
         println!("[ERROR] NtFsControlFile: {:#x} {}, cannot write symlink in reparse point", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
@@ -212,12 +225,12 @@ pub unsafe fn write_reparse_point(file_handle: HANDLE, buf: &[u8]) -> Result<()>
     Ok(())
 }
 
-pub unsafe fn delete_reparse_point(file_handle: HANDLE, tag: u32) -> Result<()> {
+pub fn delete_reparse_point(file_handle: HANDLE, tag: u32) -> Result<()> {
     let mut buf = REPARSE_DATA_BUFFER::default();
     buf.ReparseTag = tag;
     buf.ReparseDataLength = 0;
     let mut isb = IO_STATUS_BLOCK::default();
-    let nt_status = NtFsControlFile(
+    let nt_status = unsafe { NtFsControlFile(
         file_handle,
         None, None, None,
         &mut isb as *mut _,
@@ -226,7 +239,7 @@ pub unsafe fn delete_reparse_point(file_handle: HANDLE, tag: u32) -> Result<()> 
         offset_of!(REPARSE_DATA_BUFFER, Anonymous) as u32,
         None,
         0,
-    );
+    ) };
     if nt_status.is_err() {
         println!("[ERROR] NtFsControlFile: {:#x} {}, cannot delete symlink in reparse point", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
@@ -234,22 +247,22 @@ pub unsafe fn delete_reparse_point(file_handle: HANDLE, tag: u32) -> Result<()> 
     Ok(())
 }
 
-pub unsafe fn read_data(file_handle: HANDLE) -> Result<Vec<u8>> {
-    let fsi = query_file_standard_infomation(file_handle)?;
+pub fn read_data(file_handle: HANDLE) -> Result<Vec<u8>> {
+    let fsi = query_file_standard_information(file_handle)?;
     let filesize = fsi.EndOfFile;
     if filesize == 0 {
         return Ok(Vec::new());
     }
     let mut buf = vec![0; filesize as usize];
     let mut isb = IO_STATUS_BLOCK::default();
-    let nt_status = NtReadFile(
+    let nt_status = unsafe { NtReadFile(
         file_handle,
         None, None, None,
         &mut isb as *mut _,
         buf.as_mut_ptr() as *mut c_void,
         buf.len() as u32,
         None, None,
-    );
+    ) };
     if nt_status.is_err() {
         println!("[ERROR] NtReadFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
@@ -258,16 +271,16 @@ pub unsafe fn read_data(file_handle: HANDLE) -> Result<Vec<u8>> {
     return Ok(buf);
 }
 
-pub unsafe fn write_data(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
+pub fn write_data(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
     let mut isb = IO_STATUS_BLOCK::default();
-    let nt_status = NtWriteFile(
+    let nt_status = unsafe { NtWriteFile(
         file_handle,
         None, None, None,
         &mut isb as *mut _,
         buf.as_ptr() as *const c_void,
         buf.len() as u32,
         None, None,
-    );
+    ) };
     if nt_status.is_err() {
         println!("[ERROR] NtWriteFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
@@ -275,15 +288,24 @@ pub unsafe fn write_data(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
     return Ok(());
 }
 
-pub fn query_file_basic_infomation(file_handle: HANDLE) -> Result<FILE_BASIC_INFORMATION> {
+pub fn query_file_ea_information(file_handle: HANDLE) -> Result<FILE_EA_INFORMATION> {
+    query_information_file::<{FileEaInformation.0}, _>(file_handle)
+}
+
+pub fn query_file_standard_information(file_handle: HANDLE) -> Result<FILE_STANDARD_INFORMATION> {
+    query_information_file::<{FileStandardInformation.0}, _>(file_handle)
+}
+
+/// Query file info for an openned file
+pub fn query_information_file<const FIC: i32, FileInfo: Default>(file_handle: HANDLE) -> Result<FileInfo> {
     let mut isb = IO_STATUS_BLOCK::default();
-    let mut fbi = FILE_BASIC_INFORMATION::default();
+    let mut fbi = FileInfo::default();
     let nt_status = unsafe { NtQueryInformationFile(
         file_handle,
         &mut isb,
         transmute(&mut fbi),
         size_of_val(&fbi) as u32,
-        FileBasicInformation,
+        FILE_INFORMATION_CLASS(FIC),
     ) };
     if nt_status.is_err() {
         println!("[ERROR] NtQueryInformationFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
@@ -292,19 +314,31 @@ pub fn query_file_basic_infomation(file_handle: HANDLE) -> Result<FILE_BASIC_INF
     Ok(fbi)
 }
 
-pub fn query_file_standard_infomation(file_handle: HANDLE) -> Result<FILE_STANDARD_INFORMATION> {
+pub fn query_file_stat_information(file_path: &UNICODE_STRING) -> Result<FILE_STAT_INFORMATION> {
+    query_information_by_name::<{FileStatInformation.0}, _>(file_path)
+}
+
+/// Query file info without opening the file,
+/// support `FileStatInformation`, `FileStatLxInformation`, `FileCaseSensitiveInformation`, `FileStatBasicInformation`
+pub fn query_information_by_name<const FIC: i32, FileInfo: Default>(file_path: &UNICODE_STRING) -> Result<FileInfo> {
     let mut isb = IO_STATUS_BLOCK::default();
-    let mut fsi = FILE_STANDARD_INFORMATION::default();
-    let nt_status = unsafe { NtQueryInformationFile(
-        file_handle,
+    let mut oa = OBJECT_ATTRIBUTES::default();
+    oa.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
+    oa.ObjectName = file_path as *const _;
+    // donot use OBJ_DONT_REPARSE as it will stop at C:
+    oa.Attributes = OBJ_CASE_INSENSITIVE | OBJ_IGNORE_IMPERSONATED_DEVICEMAP;
+
+    let mut fbi = FileInfo::default();
+    let nt_status = unsafe { NtQueryInformationByName(
+        &oa as *const _,
         &mut isb,
-        transmute(&mut fsi),
-        size_of_val(&fsi) as u32,
-        FileStandardInformation,
+        transmute(&mut fbi),
+        size_of_val(&fbi) as u32,
+        FILE_INFORMATION_CLASS(FIC),
     ) };
     if nt_status.is_err() {
-        println!("[ERROR] NtQueryInformationFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
+        println!("[ERROR] NtQueryInformationByName: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
     }
-    Ok(fsi)
+    Ok(fbi)
 }

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-use windows::core::{Error, HRESULT, Result};
+use windows::core::{Result};
 use windows_registry::{Key, CURRENT_USER};
 
 use crate::posix::{load_groups, load_users, PosixIdentifier};
