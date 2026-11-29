@@ -33,7 +33,7 @@ pub fn downgrade_distro(distro: &mut Distro) {
 }
 
 pub fn downgrade_path(real_path: &Path) -> std::io::Result<()> {
-    let mut wsl_file = WslFile::open(&real_path, false)?;
+    let mut wsl_file = WslFile::open(&real_path, true)?;
     let ea_buffer = wsl_file.read_ea().unwrap_or(None);    
     let ea_parsed = ea_buffer.as_ref()
     .map(|ea_buffer| {
@@ -84,14 +84,13 @@ pub fn downgrade(wsl_file: &mut WslFile, wslfs: &WslfsParsed, lxfs: &LxfsParsed)
     for ea in ea_to_remove {
         ea_out.add(ea,"".as_bytes());
     }
-
-    // donot exit for one file
     let _ = write_ea(wsl_file.file_handle, &ea_out.buffer);
 
     // 3. special files, remove sparse point
     if let Some(t) = wslfs.reparse_tag {
-        if  t != StModeType::UNKNOWN && t != StModeType::REG {
+        if t != StModeType::UNKNOWN && t != StModeType::REG && t != StModeType::DIR {
             let _ = delete_reparse_point(wsl_file.file_handle, t.tag_id());
+            wsl_file.reparse_tag = 0;
             let _ = wsl_file.reopen_to_write();
         }
     }

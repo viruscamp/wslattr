@@ -393,16 +393,6 @@ fn read_lx_symlink(file_handle: HANDLE) -> Result<String> {
     return Ok(link);
 }
 
-// only for wslfs -> lxfs
-pub fn delete_wslfs_reparse_point(wsl_file: &mut WslFile) -> Result<()> {
-    assert!(wsl_file.writable);
-    assert!(wsl_file.reparse_tag != 0);
-    delete_reparse_point(wsl_file.file_handle, wsl_file.reparse_tag)?;
-    wsl_file.reparse_tag = 0;
-    wsl_file.reopen_to_write()?; // open as normal file
-    Ok(())
-}
-
 // only for lxfs -> wslfs
 pub unsafe fn set_wslfs_reparse_point(wsl_file: &mut WslFile, tag: StModeType, symlink: Option<&str>) -> Result<()> {
     assert!(wsl_file.writable);

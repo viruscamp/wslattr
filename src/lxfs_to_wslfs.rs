@@ -34,7 +34,7 @@ pub fn upgrade_distro(distro: &mut Distro) {
 }
 
 pub fn upgrade_path(real_path: &Path) -> std::io::Result<()> {
-    let mut wsl_file = WslFile::open(&real_path, false)?;
+    let mut wsl_file = WslFile::open(&real_path, true)?;
     let ea_buffer = wsl_file.read_ea().unwrap_or(None);    
     let ea_parsed = ea_buffer.as_ref()
     .map(|ea_buffer| {
@@ -101,7 +101,7 @@ pub fn upgrade(wsl_file: &mut WslFile, wslfs: &WslfsParsed, lxfs: &LxfsParsed) {
     let _ = write_ea(wsl_file.file_handle, &ea_out.buffer);
 
     // 4. special files, clear contents, and set sparse point
-    if mode_type != StModeType::REG && mode_type != StModeType::UNKNOWN {
+    if mode_type != StModeType::UNKNOWN && mode_type != StModeType::REG && mode_type != StModeType::DIR {
         let symlink = if mode_type == StModeType::LNK {
             // 4.1. symlink files
             lxfs.symlink.as_ref().map(|x| x.as_str())
