@@ -4,7 +4,7 @@ use std::path::Path;
 use crate::distro::{Distro, FsType};
 use crate::ea_parse::{EaOut, get_buffer, parse_ea};
 use crate::lxfs::{EaLxattrbV1, LXATTRB, LXXATTR, LxfsParsed, dev_major, dev_minor};
-use crate::ntfs_io::{write_data, write_ea};
+use crate::ntfs_io::{truncate_file, write_ea};
 use crate::posix::StModeType;
 use crate::wsl_file::{WslFile, WslFileAttributes};
 use crate::wslfs::{LX_DOT, LXDEV, LXEA, LXGID, LXMOD, LXUID, Lxdev, WslfsParsed, set_wslfs_reparse_point};
@@ -108,7 +108,7 @@ pub fn upgrade(wsl_file: &mut WslFile, wslfs: &WslfsParsed, lxfs: &LxfsParsed) {
         } else {
             None
         };
-        let _ = write_data(wsl_file.file_handle, &[]);
+        let _ = truncate_file(wsl_file.file_handle, 0);
         let _ = unsafe { set_wslfs_reparse_point(wsl_file, mode_type, symlink) };
     }
 }

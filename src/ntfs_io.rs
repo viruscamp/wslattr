@@ -19,7 +19,9 @@ use windows::Wdk::Storage::FileSystem::{
     NtReadFile,
     NtWriteFile,
     NtFsControlFile, REPARSE_DATA_BUFFER,
+    NtSetInformationFile, FileEndOfFileInformation,
 };
+use windows::Wdk::System::SystemServices::{FILE_END_OF_FILE_INFORMATION};
 use windows::Win32::Foundation::{
     HANDLE, NTSTATUS, UNICODE_STRING,
     STATUS_SUCCESS, STATUS_BUFFER_OVERFLOW, STATUS_IO_REPARSE_TAG_NOT_HANDLED, STATUS_REPARSE_POINT_ENCOUNTERED,
@@ -261,7 +263,8 @@ pub fn read_data(file_handle: HANDLE) -> Result<Vec<u8>> {
         &mut isb as *mut _,
         buf.as_mut_ptr() as *mut c_void,
         buf.len() as u32,
-        None, None,
+        Some(&0),
+        None,
     ) };
     if nt_status.is_err() {
         println!("[ERROR] NtReadFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
@@ -279,13 +282,32 @@ pub fn write_data(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
         &mut isb as *mut _,
         buf.as_ptr() as *const c_void,
         buf.len() as u32,
-        None, None,
+        Some(&0),
+        None,
     ) };
     if nt_status.is_err() {
         println!("[ERROR] NtWriteFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
         return Err(nt_status.to_io_error());
     }
     return Ok(());
+}
+
+pub fn truncate_file(file_handle: HANDLE, size: u64) -> Result<()> {
+    let mut isb = IO_STATUS_BLOCK::default();
+    let mut eof_info = FILE_END_OF_FILE_INFORMATION::default();
+    eof_info.EndOfFile = size as i64;
+    let nt_status = unsafe { NtSetInformationFile(
+        file_handle,
+        &mut isb,
+        &eof_info as *const _ as *const c_void,
+        size_of_val(&eof_info) as u32,
+        FileEndOfFileInformation,
+    ) };
+    if nt_status.is_err() {
+        println!("[ERROR] NtSetInformationFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
+        return Err(nt_status.to_io_error());
+    }
+    Ok(())
 }
 
 pub fn query_file_ea_information(file_handle: HANDLE) -> Result<FILE_EA_INFORMATION> {

@@ -399,14 +399,12 @@ pub unsafe fn set_wslfs_reparse_point(wsl_file: &mut WslFile, tag: StModeType, s
 
     let reparse_tag_id = tag.tag_id();
     if wsl_file.reparse_tag != 0 {
+        // there is reparse point already
         let t = wsl_file.reparse_tag;
         if t != reparse_tag_id {
             delete_reparse_point(wsl_file.file_handle, t)?;
             wsl_file.reparse_tag = 0;
         }
-    } else {
-        // TODO: reopen with reparse data
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cannot add reparse point"));
     }
 
     let mut buf = match &tag {
