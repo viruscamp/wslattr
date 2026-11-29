@@ -5,11 +5,10 @@ use std::path::{absolute, Path, PathBuf};
 use clap::{Parser, Subcommand};
 
 use ea_parse::{EaEntry, EaOut};
-use lxfs::{EaLxattrbV1, LxfsParsed, LxxattrOut, LXATTRB, LXXATTR};
-use ntfs_io::{delete_reparse_point, write_data};
+use lxfs::LxfsParsed;
 use path_utils::{is_path_prefix_disk, is_unix_absolute, try_get_abs_path_prefix, try_get_distro_from_unc_prefix};
 use distro::{Distro, DistroSource, FsType};
-use posix::{chmod_all, lsperms, StModeType, DEFAULT_MODE};
+use posix::{chmod_all, lsperms, DEFAULT_MODE};
 use windows::Win32::Foundation::HANDLE;
 use wsl_file::{WslFile, WslFileAttributes};
 use wslfs::WslfsParsed;
@@ -26,6 +25,8 @@ mod wslfs;
 mod time_utils;
 mod posix;
 mod escape_utils;
+mod wslfs_to_lxfs;
+mod lxfs_to_wslfs;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None, args_conflicts_with_subcommands = true)]
@@ -108,6 +109,17 @@ enum Command {
         #[clap(flatten)]
         args_change: ArgsChange,
     },
+    /// Like 'wslconfig /upgrade', convert a WSL1 distro from 'lxfs' to 'wslfs'
+    Upgrade {
+        /// distro install path
+        #[clap(conflicts_with("distro"))]
+        path: Option<PathBuf>,
+
+        /// WSL distro from registry, to get WSL1 fs type
+        #[clap(conflicts_with("path"))]
+        #[arg(long, short)]
+        distro: Option<String>,
+    },
     /// Reserve operation of 'wslconfig /upgrade', convert a WSL1 distro from 'wslfs' to 'lxfs'
     Downgrade {
         /// distro install path
@@ -155,6 +167,34 @@ fn main() {
             Chmod { args_change, modes } => chmod(args_change, modes),
             SetAttr { args_change, name, value } => set_attr(args_change, name, value),
             RmAttr { args_change, name } => rm_attr(args_change, name),
+            Upgrade { path, distro } => {
+                if path.is_some() && distro.is_some() {
+                    println!("[ERROR] path and distro args are conflicted");
+                    return;
+                }
+                if path.is_none() && distro.is_none() {
+                    println!("[ERROR] there must be one of path or distro args");
+                    return;
+                }
+                if let Some(name) = distro {
+                    match distro::try_load(&name) {
+                        Ok(mut d) => {
+                            lxfs_to_wslfs::upgrade_distro(&mut d);
+                        },
+                        Err(e) => {
+                            println!("[ERROR] cannot load distro from arg: {}, error: {e:?}", name);
+                            return;
+                        }
+                    }
+                } else if let Some(path) = path {
+                    open_todo(ArgsView { path, distro: None }, true, |mut wsl_file, _distro, wslfs, lxfs| {
+                        lxfs_to_wslfs::upgrade(&mut wsl_file, &wslfs, &lxfs);
+                    });
+                } else {
+                    println!("[ERROR] there must be one of path or distro args");
+                    return;
+                }
+            },
             Downgrade { path, distro } => {
                 if path.is_some() && distro.is_some() {
                     println!("[ERROR] path and distro args are conflicted");
@@ -165,18 +205,9 @@ fn main() {
                     return;
                 }
                 if let Some(name) = distro {
-                    match distro::try_load(&name) 
-                    {
+                    match distro::try_load(&name) {
                         Ok(mut d) => {
-                            if d.fs_type.is_none() {
-                                print!("[ERROR] WSL distro: {} is WSL2", &d.name);
-                                return;
-                            }
-                            if d.fs_type == Some(FsType::Lxfs) {
-                                print!("[ERROR] WSL distro: {} is LxFs already", &d.name);
-                                return;
-                            }
-                            downgrade_distro(&mut d);
+                            wslfs_to_lxfs::downgrade_distro(&mut d);
                         },
                         Err(e) => {
                             println!("[ERROR] cannot load distro from arg: {}, error: {e:?}", name);
@@ -184,8 +215,8 @@ fn main() {
                         }
                     }
                 } else if let Some(path) = path {
-                    open_to_view(ArgsView { path, distro: None }, |mut wsl_file, _distro, wslfs, lxfs| {
-                        downgrade(&mut wsl_file, &wslfs, &lxfs);
+                    open_todo(ArgsView { path, distro: None }, true, |mut wsl_file, _distro, wslfs, lxfs| {
+                        wslfs_to_lxfs::downgrade(&mut wsl_file, &wslfs, &lxfs);
                     });
                 } else {
                     println!("[ERROR] there must be one of path or distro args");
@@ -202,7 +233,6 @@ fn main() {
                 get_ea(&mut wsl_file, name);
             }
         }
-
     } else if let Some(args_view) = args.args_view {
         view(args_view);
     } else {
@@ -211,59 +241,43 @@ fn main() {
     }
 }
 
-fn open_to_view(args: ArgsView, f: impl FnOnce(WslFile, Option<Distro>, WslfsParsed, LxfsParsed) -> ()) {
+fn open_todo(args: ArgsView, writable: bool, f: impl for<'a> FnOnce(WslFile, Option<Distro>, WslfsParsed<'a>, LxfsParsed<'a>) -> ()) {
     let distro = try_load_distro(args.distro.as_ref(), Some(&args.path));
-
-    if let Some(wsl_file) = load_wsl_file(&args.path, distro.as_ref()) {
+    if let Some(wsl_file) = load_wsl_file(&args.path, distro.as_ref(), writable) {
         let ea_buffer = wsl_file.read_ea().unwrap_or(None);
-
         if ea_buffer.is_none() {
             println!("no EAs exists");
-        }
-        
+        }        
         let ea_parsed = ea_buffer.as_ref()
         .map(|ea_buffer| {
             ea_parse::parse_ea(&ea_buffer)
         });
-
-        let wslfs = wslfs::WslfsParsed::load(&wsl_file, &ea_parsed);
-    
-        let lxfs = lxfs::LxfsParsed::load(&wsl_file, &ea_parsed);
-
-        f(wsl_file, distro, wslfs, lxfs)
+        let wslfs = WslfsParsed::load(&wsl_file, &ea_parsed);    
+        let lxfs = LxfsParsed::load(&wsl_file, &ea_parsed);
+        f(wsl_file, distro, wslfs, lxfs);
     } else {
         println!("[ERROR] load file failed");
     }
 }
 
+fn open_to_view(args: ArgsView, f: impl FnOnce(WslFile, Option<Distro>, WslfsParsed, LxfsParsed) -> ()) {
+    open_todo(args, false, f)
+}
+
 fn view(args_view: ArgsView) {
     open_to_view(args_view, |wsl_file, distro, wslfs, lxfs| {        
         print_file_time(&wsl_file);
-
         wslfs.fmt(&mut std::io::stdout().lock(), distro.as_ref()).unwrap();
         lxfs.fmt(&mut std::io::stdout().lock(), distro.as_ref()).unwrap();
     });
 }
 
-fn open_to_change(args: ArgsChange, f: impl FnOnce(WslFile, Option<Distro>, &mut dyn WslFileAttributes ) -> ()) {
-    let distro = try_load_distro(args.distro.as_ref(), Some(&args.path));
-
-    if let Some(mut wsl_file) = load_wsl_file(&args.path, distro.as_ref()) {
-        let ea_buffer = wsl_file.read_ea().unwrap_or(None);
-
-        if ea_buffer.is_none() {
-            println!("no EAs exists");
-        }
-        
-        let ea_parsed = ea_buffer.as_ref()
-        .map(|ea_buffer| {
-            ea_parse::parse_ea(&ea_buffer)
-        });
-
-        let mut wslfs = wslfs::WslfsParsed::load(&wsl_file, &ea_parsed);
-    
-        let mut lxfs = lxfs::LxfsParsed::load(&wsl_file, &ea_parsed);
-
+fn open_to_change(args: ArgsChange, f: impl FnOnce(WslFile, Option<Distro>, &mut dyn WslFileAttributes) -> ()) {
+    let args_view = ArgsView {
+        path: args.path,
+        distro: args.distro,
+    };
+    return open_todo(args_view, true, |wsl_file, distro, mut wslfs, mut lxfs| {
         let wsl_attrs: &mut dyn WslFileAttributes = if let Some(fs_type) = args.fs_type {
             println!("use fs_type: {:?} from arg --fs_type", fs_type);
             match fs_type {
@@ -288,12 +302,8 @@ fn open_to_change(args: ArgsChange, f: impl FnOnce(WslFile, Option<Distro>, &mut
             println!("[ERROR] cannot determine fs_type, cause no wslfs nor lxfs metadata exists");
             return;
         };
-
-        wsl_file.reopen_to_write().unwrap();
         f(wsl_file, distro, wsl_attrs)
-    } else {
-        println!("[ERROR] load file failed");
-    }
+    });
 }
 
 fn chown(args: ArgsChange, user: String) {
@@ -465,7 +475,7 @@ fn try_load_distro<S: AsRef<str>, P: AsRef<Path>>(arg_distro: Option<S>, path: O
     return None;
 }
 
-fn load_wsl_file(in_path: &Path, distro: Option<&Distro>) -> Option<WslFile> {
+fn load_wsl_file(in_path: &Path, distro: Option<&Distro>, writable: bool) -> Option<WslFile> {
     let real_path;
 
     if is_unix_absolute(in_path) {
@@ -506,106 +516,8 @@ fn load_wsl_file(in_path: &Path, distro: Option<&Distro>) -> Option<WslFile> {
 
     println!("real path: {}", &real_path.display());
 
-    let wsl_file = WslFile::open(&real_path, false).expect("failed to open file");
+    let wsl_file = WslFile::open(&real_path, writable).expect("failed to open file");
     return Some(wsl_file);
-}
-
-fn downgrade_distro(distro: &mut Distro) {
-    for entry in walkdir::WalkDir::new(&distro.base_path.join("rootfs")) {
-        if let Ok(entry) = entry {
-            if let Ok(_) = downgrade_path(&entry.path()){
-                println!("downgrade success: {}", entry.path().display());
-            } else {
-                println!("downgrade failed: {}", entry.path().display());
-            }
-        }
-    }
-    match distro.set_fs_type(Some(FsType::Lxfs)) {
-        Ok(_) => println!("downgrade success, set {} fs_type(Version) to 1", &distro.name),
-        Err(err) => println!("downgrade fail, set {} fs_type(Version) failed: {}", &distro.name, err.message()),
-    };
-}
-
-fn downgrade_path(real_path: &Path) -> std::io::Result<()> {
-    let mut wsl_file = WslFile::open(&real_path, false)?;
-    let ea_buffer = wsl_file.read_ea().unwrap_or(None);
-    
-    let ea_parsed = ea_buffer.as_ref()
-    .map(|ea_buffer| {
-        ea_parse::parse_ea(&ea_buffer)
-    });
-
-    let wslfs = wslfs::WslfsParsed::load(&wsl_file, &ea_parsed);
-    let lxfs = lxfs::LxfsParsed::load(&wsl_file, &ea_parsed);
-
-    downgrade(&mut wsl_file, &wslfs, &lxfs);
-
-    Ok(())
-}
-
-fn downgrade(wsl_file: &mut WslFile,  wslfs: &WslfsParsed, lxfs: &LxfsParsed) {
-    if lxfs.maybe() {
-        println!("{} maybe lxfs already", unsafe { wsl_file.full_path.Buffer.display() });
-        return;
-    }
-    let mut ea_to_remove = vec![
-        wslfs::LXUID.as_bytes(),        
-        wslfs::LXGID.as_bytes(),
-        wslfs::LXMOD.as_bytes(),
-        wslfs::LXDEV.as_bytes()
-    ];
-
-    let mut ea_out = EaOut::default();
-
-    // 1. for all files, set LXATTRB
-    let mut lxattrb = EaLxattrbV1::new(Some(&wsl_file.file_stat_info));
-
-    lxattrb.st_uid = wslfs.get_uid().unwrap_or(0);
-    lxattrb.st_gid = wslfs.get_gid().unwrap_or(0);
-    lxattrb.st_mode = wslfs.get_mode().unwrap_or(0);
-
-    let dev_major = wslfs.get_dev_major().unwrap_or(0);
-    let dev_minor = wslfs.get_dev_minor().unwrap_or(0);
-    lxattrb.st_rdev = lxfs::make_dev(dev_major, dev_minor);
-
-    let lxattrb_bytes = unsafe {
-		std::slice::from_raw_parts(
-			&lxattrb as *const _ as *const u8,
-			std::mem::size_of_val(&lxattrb)
-		)
-	};
-    ea_out.add(LXATTRB.as_bytes(), lxattrb_bytes);
-
-    // 2. for all files, set LXXATTR, from LX.*
-    let mut lxxattr_out = LxxattrOut::default();
-    for dot_ea in &wslfs.lx_dot_ea {
-        ea_to_remove.push(&dot_ea.name_ea());
-        lxxattr_out.add(&dot_ea.name(), &dot_ea.value());
-    }
-    ea_out.add(LXXATTR.as_bytes(), &lxxattr_out.buffer);
-
-    // write EA
-    for ea in ea_to_remove {
-        ea_out.add(ea,"".as_bytes());
-    }
-
-    // donot exit for one file
-    let _ = wsl_file.reopen_to_write();
-    let _ = ntfs_io::write_ea(wsl_file.file_handle, &ea_out.buffer);
-
-    // 3. special files, remove sparse point
-    if let Some(t) = wslfs.reparse_tag {
-        if  t != StModeType::UNKNOWN {
-            use wslfs::WslfsReparseTag;
-            let _ = delete_reparse_point(wsl_file.file_handle, t.tag_id());
-        }
-    }
-
-    // 4. symlink files, write file content
-    if let Some(ref symlink) = wslfs.symlink {
-        let _ = wsl_file.reopen_to_write();
-        let _ = write_data(wsl_file.file_handle, symlink.as_bytes());
-    }
 }
 
 fn print_file_time(wsl_file: &WslFile) {

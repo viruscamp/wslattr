@@ -62,7 +62,7 @@ impl EaLxattrbV1 {
 #[derive(Default)]
 pub struct LxfsParsed<'a> {
     pub lxattrb: Option<Cow<'a, EaLxattrbV1>>,
-    lxxattr: Option<Vec<LxxattrEntry<'a>>>,
+    pub lxxattr: Option<Vec<LxxattrEntry<'a>>>,
     pub symlink: Option<String>,
 
     pub file_stat_info: Option<FILE_STAT_INFORMATION>,
@@ -71,10 +71,10 @@ pub struct LxfsParsed<'a> {
 const MINORBITS: usize = 20;
 const MINORMASK: u32 = (1u32 << MINORBITS) - 1;
 
-const fn dev_major(dev: u32) -> u32 {
+pub const fn dev_major(dev: u32) -> u32 {
     dev >> MINORBITS
 }
-const fn dev_minor(dev: u32) -> u32 {
+pub const fn dev_minor(dev: u32) -> u32 {
     dev & MINORMASK
 }
 pub const fn make_dev(ma: u32, mi: u32) -> u32 {
@@ -285,7 +285,7 @@ impl<'a> WslFileAttributes<'a> for LxfsParsed<'a> {
     }
 }
 
-struct LxxattrEntry<'a> {
+pub struct LxxattrEntry<'a> {
     pub name: Cow<'a, [u8]>,
     /// None means will be deleted in save
     pub value: Option<Cow<'a, [u8]>>,

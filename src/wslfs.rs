@@ -432,6 +432,7 @@ pub unsafe fn set_wslfs_reparse_point(wsl_file: &mut WslFile, tag: StModeType, s
             core::ptr::copy(s.as_ptr(), reparse_data.link.as_mut_ptr(), s.bytes().len());
             buf
         },
+        StModeType::REG | StModeType::UNKNOWN => return Ok(()),
         _ => {
             let buf_len = offset_of!(ReparseDataBufferLxSymlink, lx_symlink_sig);
             let mut buf = vec![0u8; buf_len];
