@@ -14,6 +14,7 @@ use windows::Wdk::Storage::FileSystem::{
     FileEaInformation, FILE_EA_INFORMATION,
     FileStandardInformation, FILE_STANDARD_INFORMATION,
     FileStatInformation, FILE_STAT_INFORMATION,
+    FilePositionInformation, FILE_POSITION_INFORMATION,
     NtQueryEaFile,
     NtSetEaFile,
     NtReadFile,
@@ -292,30 +293,16 @@ pub fn write_data(file_handle: HANDLE, buf: &[u8]) -> Result<()> {
     return Ok(());
 }
 
-pub fn truncate_file(file_handle: HANDLE, size: u64) -> Result<()> {
-    let mut isb = IO_STATUS_BLOCK::default();
-    let mut eof_info = FILE_END_OF_FILE_INFORMATION::default();
-    eof_info.EndOfFile = size as i64;
-    let nt_status = unsafe { NtSetInformationFile(
-        file_handle,
-        &mut isb,
-        &eof_info as *const _ as *const c_void,
-        size_of_val(&eof_info) as u32,
-        FileEndOfFileInformation,
-    ) };
-    if nt_status.is_err() {
-        println!("[ERROR] NtSetInformationFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
-        return Err(nt_status.to_io_error());
-    }
-    Ok(())
-}
-
 pub fn query_file_ea_information(file_handle: HANDLE) -> Result<FILE_EA_INFORMATION> {
     query_information_file::<{FileEaInformation.0}, _>(file_handle)
 }
 
 pub fn query_file_standard_information(file_handle: HANDLE) -> Result<FILE_STANDARD_INFORMATION> {
     query_information_file::<{FileStandardInformation.0}, _>(file_handle)
+}
+
+pub fn query_file_position(file_handle: HANDLE) -> Result<FILE_POSITION_INFORMATION> {
+    query_information_file::<{FilePositionInformation.0}, _>(file_handle)
 }
 
 /// Query file info for an openned file
@@ -363,4 +350,34 @@ pub fn query_information_by_name<const FIC: i32, FileInfo: Default>(file_path: &
         return Err(nt_status.to_io_error());
     }
     Ok(fbi)
+}
+
+pub fn truncate_file(file_handle: HANDLE, size: i64) -> Result<()> {
+    let mut eof_info = FILE_END_OF_FILE_INFORMATION::default();
+    eof_info.EndOfFile = size;
+    set_information_file::<{FileEndOfFileInformation.0}, _>(file_handle, eof_info)?;
+    return Ok(());
+}
+
+pub fn set_file_position(file_handle: HANDLE, size: i64) -> Result<()> {
+    let mut eof_info = FILE_POSITION_INFORMATION::default();
+    eof_info.CurrentByteOffset = size;
+    set_information_file::<{FilePositionInformation.0}, _>(file_handle, eof_info)?;
+    return Ok(());
+}
+
+pub fn set_information_file<const FIC: i32, FileInfo>(file_handle: HANDLE, fi: FileInfo) -> Result<()> {
+    let mut isb = IO_STATUS_BLOCK::default();
+    let nt_status = unsafe { NtSetInformationFile(
+        file_handle,
+        &mut isb,
+        &fi as *const _ as *const c_void,
+        size_of_val(&fi) as u32,
+        FILE_INFORMATION_CLASS(FIC),
+    ) };
+    if nt_status.is_err() {
+        println!("[ERROR] NtSetInformationFile: {:#x} {}", nt_status.0, nt_status.to_hresult().message());
+        return Err(nt_status.to_io_error());
+    }
+    Ok(())
 }
